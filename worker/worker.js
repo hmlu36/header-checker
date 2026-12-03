@@ -1,357 +1,352 @@
 /**
- * Cloudflare Worker: allow-listed HTTP response-header scanner proxy.
+ * HTTP 安全標頭檢測工具 - Cloudflare Worker 代理
  *
- * Required environment variables:
- *   ALLOWED_ORIGINS  Exact browser origins, comma-separated.
- *                    Example: https://ACCOUNT.github.io,http://127.0.0.1:8765
- *   ALLOWED_HOSTS    Exact target hostnames, comma-separated.
- *                    Example: cems.moenv.gov.tw,example.com
+ * 用途：搭配 GitHub Pages 靜態前端使用，負責發送 HTTP 請求、
+ * 逐跳收集導頁前／導頁後的完整回應標頭（含多個 Set-Cookie），
+ * 並對最終頁面執行 CORS Origin 探測。
  *
- * Redirect targets must also be in ALLOWED_HOSTS. This deliberately is not an
- * unrestricted URL proxy: keep the allow-list limited to sites you own or are
- * authorized to assess.
+ * 部署方式：
+ * 1. 登入 Cloudflare Dashboard -> Workers & Pages -> Create Worker
+ * 2. 點 Edit code，將此檔案完整貼上並 Deploy
+ * 3. 將產生的 *.workers.dev 網址填入 web/config.js (與 docs/config.js) 的 workerUrl
  */
 
-const MAX_BODY_BYTES = 4096;
-const MAX_REDIRECTS = 10;
-const MAX_TIMEOUT_MS = 15000;
+const DEFAULT_TIMEOUT_MS = 10000;
+const MAX_TIMEOUT_MS = 30000;
+const DEFAULT_MAX_REDIRECTS = 10;
+const REDIRECT_CODES = new Set([301, 302, 303, 307, 308]);
+const CORS_PROBE_ORIGIN = "https://evil.example";
+
+// 若要限制只有特定 GitHub Pages 網域能呼叫此 Worker，可將 "*" 改為你的網域陣列，例如：
+// const ALLOWED_ORIGINS = ["https://your-username.github.io"];
+const ALLOWED_ORIGINS = ["*"];
+
 const USER_AGENT =
-  "Mozilla/5.0 (compatible; HeaderCheck/1.0; +https://github.com/)";
-const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+  "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 HeaderScan/1.0";
 
-function splitList(value) {
-  return String(value || "")
-    .split(",")
-    .map((item) => item.trim().toLowerCase())
-    .filter(Boolean);
-}
-
-function originHeaders(request, env) {
+function corsHeaders(request) {
   const origin = request.headers.get("Origin") || "";
-  const allowed = splitList(env.ALLOWED_ORIGINS);
-  if (!origin || !allowed.includes(origin.toLowerCase())) return null;
+  let allowOrigin = "*";
+  if (!ALLOWED_ORIGINS.includes("*")) {
+    allowOrigin = ALLOWED_ORIGINS.includes(origin) ? origin : ALLOWED_ORIGINS[0] || "";
+  }
   return {
-    "Access-Control-Allow-Origin": origin,
-    "Access-Control-Allow-Methods": "POST, OPTIONS",
+    "Access-Control-Allow-Origin": allowOrigin,
+    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
     "Access-Control-Allow-Headers": "Content-Type",
     "Access-Control-Max-Age": "86400",
-    Vary: "Origin",
+    "Vary": "Origin",
   };
 }
 
-function jsonResponse(request, env, payload, status = 200) {
-  const headers = new Headers({
-    "Content-Type": "application/json; charset=utf-8",
-    "Cache-Control": "no-store",
-    "X-Content-Type-Options": "nosniff",
+function jsonResponse(request, status, payload) {
+  return new Response(JSON.stringify(payload), {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      ...corsHeaders(request),
+    },
   });
-  const cors = originHeaders(request, env);
-  if (cors) {
-    for (const [name, value] of Object.entries(cors)) headers.set(name, value);
-  }
-  return new Response(JSON.stringify(payload), { status, headers });
 }
 
-function normalizeTarget(input) {
-  if (typeof input !== "string" || !input.trim()) {
-    throw new Error("請輸入要檢測的網址。");
-  }
-  let value = input.replace(/\s+/g, "");
-  if (value.length > 2048) throw new Error("網址過長（上限 2048 字元）。");
-  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(value)) value = `https://${value}`;
-
-  let url;
-  try {
-    url = new URL(value);
-  } catch {
-    throw new Error("網址格式不正確。");
-  }
-  if (!["http:", "https:"].includes(url.protocol)) {
-    throw new Error("只支援 http:// 或 https:// 網址。");
-  }
-  if (url.username || url.password) {
-    throw new Error("網址不可包含帳號或密碼。");
-  }
-  if (!url.hostname || url.hostname.endsWith(".")) {
-    throw new Error("網址缺少有效的主機名稱。");
-  }
-  if (url.port && !["80", "443"].includes(url.port)) {
-    throw new Error("Cloudflare Worker 版只允許 HTTP/HTTPS 標準連接埠（80/443）。");
-  }
-  url.hash = "";
-  return url;
+function isOriginAllowed(request) {
+  if (ALLOWED_ORIGINS.includes("*")) return true;
+  const origin = request.headers.get("Origin");
+  if (!origin) return true;
+  return ALLOWED_ORIGINS.includes(origin);
 }
 
-function validateTargetHost(url, env) {
-  const host = url.hostname.toLowerCase();
-  const allowedHosts = splitList(env.ALLOWED_HOSTS);
-  if (!allowedHosts.length) {
-    throw new Error("Worker 尚未設定 ALLOWED_HOSTS，請先完成 Cloudflare Worker 設定。");
-  }
-  if (!allowedHosts.includes(host)) {
-    throw new Error(
-      `不允許掃描此網域：${host}。請只掃描你有權限測試的網域，並由管理者將網域加入 Worker 的 ALLOWED_HOSTS。`,
-    );
-  }
-  // Extra guard: don't permit loopback, private, link-local, or metadata targets.
+function isPrivateOrBlockedHost(hostname) {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
   if (
     host === "localhost" ||
     host.endsWith(".localhost") ||
     host.endsWith(".local") ||
-    /^\d{1,3}(?:\.\d{1,3}){3}$/.test(host) ||
-    host.includes(":") ||
-    host === "metadata.google.internal"
+    host.endsWith(".internal")
   ) {
-    throw new Error("Worker 不允許掃描 localhost 或 IP 位址。");
+    return true;
   }
+
+  // IPv4 私有／保留網段檢查
+  const ipv4Match = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4Match) {
+    const [a, b, c, d] = ipv4Match.slice(1).map(Number);
+    if ([a, b, c, d].some((n) => n < 0 || n > 255)) return true;
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a >= 224) return true;
+    return false;
+  }
+
+  // IPv6 迴環／私有網段檢查
+  if (host.includes(":")) {
+    if (host === "::" || host === "::1") return true;
+    if (host.startsWith("fe80:") || host.startsWith("fc") || host.startsWith("fd")) return true;
+    if (host.startsWith("::ffff:")) return true;
+  }
+
+  return false;
 }
 
-function responseHeaders(response) {
+function normalizeUrl(raw) {
+  let value = String(raw || "").trim();
+  if (!value) {
+    throw new Error("請輸入要檢測的網址。");
+  }
+  if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(value)) {
+    value = "https://" + value;
+  }
+  let parsed;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new Error("網址格式不正確，請確認後再試。");
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error("只支援 http:// 或 https:// 網址。");
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error("網址不可包含帳號或密碼。");
+  }
+  if (isPrivateOrBlockedHost(parsed.hostname)) {
+    throw new Error("基於安全限制，雲端代理不允許掃描 localhost 或內網位址。");
+  }
+  return parsed.toString();
+}
+
+function extractHeaders(headers) {
   const pairs = [];
-  const cookies =
-    typeof response.headers.getSetCookie === "function"
-      ? response.headers.getSetCookie()
-      : [];
-  response.headers.forEach((value, name) => {
-    if (name.toLowerCase() !== "set-cookie") pairs.push([name, value]);
-  });
-  for (const value of cookies) pairs.push(["Set-Cookie", value]);
+  for (const [key, value] of headers.entries()) {
+    if (key.toLowerCase() === "set-cookie") continue;
+    pairs.push([key, value]);
+  }
+  let cookies = [];
+  if (typeof headers.getSetCookie === "function") {
+    cookies = headers.getSetCookie();
+  } else if (typeof headers.getAll === "function") {
+    cookies = headers.getAll("set-cookie");
+  } else {
+    const single = headers.get("set-cookie");
+    if (single) cookies = [single];
+  }
+  for (const cookie of cookies) {
+    pairs.push(["set-cookie", cookie]);
+  }
   return pairs;
 }
 
-async function fetchHeaders(url, timeoutMs, origin = null) {
-  const headers = new Headers({
-    "User-Agent": USER_AGENT,
-    Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-    "Accept-Language": "zh-TW,zh;q=0.9,en-US;q=0.8,en;q=0.7",
-    "Cache-Control": "no-cache",
-  });
-  if (origin) headers.set("Origin", origin);
-
-  const response = await fetch(url.toString(), {
-    method: "GET",
-    headers,
-    redirect: "manual",
-    signal: AbortSignal.timeout(timeoutMs),
-  });
-  const result = {
-    status: response.status,
-    reason: response.statusText || "",
-    headers: responseHeaders(response),
-  };
-  try {
-    await response.body?.cancel();
-  } catch {
-    // The response body is intentionally not read; only response headers matter.
-  }
-  return result;
-}
-
-async function readJsonBody(request) {
-  const reader = request.body?.getReader();
-  if (!reader) throw new Error("請求內容為空。");
-  const chunks = [];
-  let total = 0;
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.byteLength;
-    if (total > MAX_BODY_BYTES) {
-      await reader.cancel();
-      throw new Error("請求內容過大。");
-    }
-    chunks.push(value);
-  }
-  const joined = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    joined.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  try {
-    return JSON.parse(new TextDecoder().decode(joined));
-  } catch {
-    throw new Error("請求格式不是有效的 JSON。");
+function updateCookieJar(jar, headers) {
+  for (const [key, value] of headers) {
+    if (key.toLowerCase() !== "set-cookie") continue;
+    const firstPart = value.split(";")[0] || "";
+    const eqIndex = firstPart.indexOf("=");
+    if (eqIndex <= 0) continue;
+    const name = firstPart.slice(0, eqIndex).trim();
+    const val = firstPart.slice(eqIndex + 1).trim();
+    if (name) jar.set(name, val);
   }
 }
 
-async function scan(request, env) {
-  const input = await readJsonBody(request);
-  const initialUrl = normalizeTarget(input.url);
-  const targetUrl = initialUrl.toString();
-  const timeoutMs = Math.max(
-    3000,
-    Math.min(MAX_TIMEOUT_MS, Number(input.timeout || 10000)),
-  );
-  const allowedOrigins = splitList(env.ALLOWED_ORIGINS);
-  if (!allowedOrigins.length) {
-    throw new Error("Worker 尚未設定 ALLOWED_ORIGINS，請先完成 Cloudflare Worker 設定。");
-  }
+function buildCookieHeader(jar) {
+  if (!jar.size) return "";
+  return Array.from(jar.entries())
+    .map(([k, v]) => `${k}=${v}`)
+    .join("; ");
+}
 
-  const startedAt = new Date().toISOString();
+async function fetchOnce(url, timeoutMs, cookieHeader, extraHeaders = {}) {
   const started = Date.now();
-  const hops = [];
-  const warnings = [];
-  const visited = new Set();
-  let current = initialUrl;
-
-  for (let index = 0; index <= MAX_REDIRECTS; index += 1) {
-    validateTargetHost(current, env);
-    const currentKey = current.toString();
-    if (visited.has(currentKey)) {
-      warnings.push(`偵測到重新導向循環：${currentKey}`);
-      break;
-    }
-    visited.add(currentKey);
-
-    let response;
-    const hopStarted = Date.now();
-    try {
-      response = await fetchHeaders(current, timeoutMs);
-    } catch (error) {
-      const message =
-        error?.name === "TimeoutError" || error?.name === "AbortError"
-          ? `連線逾時（${Math.round(timeoutMs / 1000)} 秒）：${current}`
-          : `無法取得回應：${error?.message || String(error)}`;
-      if (!hops.length) throw new Error(message);
-      hops[hops.length - 1].note = message;
-      warnings.push(message);
-      break;
-    }
-
-    const locationValue =
-      response.headers.find(
-        ([name]) => name.toLowerCase() === "location",
-      )?.[1] || null;
-    const location = locationValue
-      ? new URL(locationValue, current).toString()
-      : null;
-    const hop = {
-      index: hops.length,
-      url: current.toString(),
-      status: response.status,
-      reason: response.reason,
-      elapsed_ms: Date.now() - hopStarted,
-      headers: response.headers,
-      location,
-      note: null,
-    };
-    hops.push(hop);
-
-    if (!REDIRECT_STATUSES.has(response.status)) break;
-    if (!location) {
-      hop.note = "重新導向回應缺少 Location 標頭，無法繼續。";
-      warnings.push(hop.note);
-      break;
-    }
-    let next;
-    try {
-      next = normalizeTarget(location);
-    } catch (error) {
-      hop.note = `重新導向目標無效：${error.message}`;
-      warnings.push(hop.note);
-      break;
-    }
-    try {
-      validateTargetHost(next, env);
-    } catch (error) {
-      hop.note = `已停止追蹤未授權的導頁目標：${next.hostname}`;
-      warnings.push(hop.note);
-      break;
-    }
-    if (visited.has(next.toString())) {
-      hop.note = `重新導向循環：${next.toString()}`;
-      warnings.push(hop.note);
-      break;
-    }
-    if (index === MAX_REDIRECTS) {
-      hop.note = `已達最大導頁次數（${MAX_REDIRECTS}），停止追蹤。`;
-      warnings.push(hop.note);
-      break;
-    }
-    current = next;
+  const reqHeaders = {
+    "User-Agent": USER_AGENT,
+    "Accept":
+      "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+    "Accept-Language": "zh-TW,zh;q=0.9,en-US;q=0.8,en;q=0.7",
+    ...extraHeaders,
+  };
+  if (cookieHeader) {
+    reqHeaders["Cookie"] = cookieHeader;
   }
 
-  if (!hops.length) throw new Error("未取得任何回應。");
-
-  let corsProbe = null;
-  if (hops[hops.length - 1].status >= 200) {
-    try {
-      const finalUrl = new URL(hops[hops.length - 1].url);
-      validateTargetHost(finalUrl, env);
-      const result = await fetchHeaders(
-        finalUrl,
-        timeoutMs,
-        "https://evil.example",
-      );
-      corsProbe = { status: result.status, headers: result.headers, error: null };
-    } catch (error) {
-      corsProbe = {
-        status: null,
-        headers: [],
-        error: error?.message || String(error),
-      };
+  let response;
+  try {
+    response = await fetch(url, {
+      method: "GET",
+      redirect: "manual",
+      headers: reqHeaders,
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  } catch (err) {
+    const msg = err && err.message ? err.message : String(err);
+    if (err && (err.name === "TimeoutError" || /abort|timeout/i.test(msg))) {
+      throw new Error(`連線逾時（超過 ${Math.round(timeoutMs / 1000)} 秒）：${url}`);
     }
+    throw new Error(`無法連線至 ${url}：${msg}`);
+  }
+
+  // 消耗或取消 body，避免 Worker 資源警告
+  try {
+    if (response.body) {
+      await response.body.cancel();
+    }
+  } catch {
+    // ignore
   }
 
   return {
-    input_url: String(input.url),
-    target_url: targetUrl,
-    final_url: hops[hops.length - 1].url,
-    started_at: startedAt,
-    duration_ms: Date.now() - started,
-    hops,
-    cors_probe: corsProbe,
-    warnings,
+    status: response.status,
+    reason: response.statusText || "",
+    headers: extractHeaders(response.headers),
+    elapsed_ms: Date.now() - started,
   };
 }
 
-export default {
-  async fetch(request, env) {
-    const url = new URL(request.url);
-    const cors = originHeaders(request, env);
+async function handleScan(request) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return jsonResponse(request, 400, { error: "請求格式不是有效的 JSON。" });
+  }
 
+  if (!body || typeof body.url !== "string" || !body.url.trim()) {
+    return jsonResponse(request, 400, { error: "請輸入要檢測的網址。" });
+  }
+
+  const inputUrl = body.url.trim();
+  let targetUrl;
+  try {
+    targetUrl = normalizeUrl(inputUrl);
+  } catch (err) {
+    return jsonResponse(request, 400, { error: err.message });
+  }
+
+  const timeoutSec = Math.min(30, Math.max(3, Number(body.timeout) || 10));
+  const timeoutMs = Math.min(MAX_TIMEOUT_MS, timeoutSec * 1000);
+  const maxRedirects = Math.min(15, Math.max(1, Number(body.max_redirects) || DEFAULT_MAX_REDIRECTS));
+
+  const scanStarted = Date.now();
+  const startedAt = new Date().toISOString();
+  const hops = [];
+  const warnings = [];
+  const cookieJar = new Map();
+  const visited = new Set();
+
+  let currentUrl = targetUrl;
+  try {
+    for (let index = 0; index <= maxRedirects; index++) {
+      if (visited.has(currentUrl)) {
+        warnings.push(`偵測到導頁循環，已於 ${currentUrl} 停止。`);
+        break;
+      }
+      visited.add(currentUrl);
+
+      const resp = await fetchOnce(currentUrl, timeoutMs, buildCookieHeader(cookieJar));
+      updateCookieJar(cookieJar, resp.headers);
+
+      let location = null;
+      const locPair = resp.headers.find(([k]) => k.toLowerCase() === "location");
+      if (REDIRECT_CODES.has(resp.status) && locPair && locPair[1]) {
+        try {
+          const resolved = new URL(locPair[1].trim(), currentUrl);
+          if (resolved.protocol === "http:" || resolved.protocol === "https:") {
+            location = resolved.toString();
+          }
+        } catch {
+          location = null;
+        }
+      }
+
+      let note = "";
+      if (index === 0) {
+        note = location ? "原始請求（導頁前）" : "原始請求（無導頁）";
+      } else if (location) {
+        note = `導頁中第 ${index} 跳`;
+      } else {
+        note = `導頁後最終頁面（第 ${index} 跳）`;
+      }
+
+      hops.push({
+        index,
+        url: currentUrl,
+        status: resp.status,
+        reason: resp.reason,
+        elapsed_ms: resp.elapsed_ms,
+        location,
+        note,
+        headers: resp.headers,
+      });
+
+      if (!location) break;
+
+      if (isPrivateOrBlockedHost(new URL(location).hostname)) {
+        warnings.push(`導頁目標 ${location} 屬於內網或受限制位址，已停止追蹤。`);
+        break;
+      }
+
+      if (index === maxRedirects) {
+        warnings.push(`已達最大導頁次數上限（${maxRedirects} 跳），後續導頁未繼續追蹤。`);
+        break;
+      }
+
+      currentUrl = location;
+    }
+  } catch (err) {
+    return jsonResponse(request, 400, {
+      error: err && err.message ? err.message : "掃描失敗。",
+    });
+  }
+
+  const finalUrl = hops.length ? hops[hops.length - 1].url : targetUrl;
+  let corsProbe = {};
+  try {
+    const probeResp = await fetchOnce(finalUrl, timeoutMs, buildCookieHeader(cookieJar), {
+      Origin: CORS_PROBE_ORIGIN,
+    });
+    corsProbe = { url: finalUrl, headers: probeResp.headers };
+  } catch (err) {
+    corsProbe = { url: finalUrl, error: err && err.message ? err.message : String(err) };
+  }
+
+  return jsonResponse(request, 200, {
+    input_url: inputUrl,
+    target_url: targetUrl,
+    final_url: finalUrl,
+    started_at: startedAt,
+    duration_ms: Date.now() - scanStarted,
+    hops,
+    warnings,
+    cors_probe: corsProbe,
+  });
+}
+
+export default {
+  async fetch(request) {
     if (request.method === "OPTIONS") {
-      if (!cors) return new Response("Origin not allowed", { status: 403 });
-      return new Response(null, {
-        status: 204,
-        headers: {
-          ...cors,
-          "Access-Control-Allow-Private-Network": "false",
-        },
+      return new Response(null, { status: 204, headers: corsHeaders(request) });
+    }
+
+    if (!isOriginAllowed(request)) {
+      return jsonResponse(request, 403, { error: "Origin 未被允許存取此掃描代理。" });
+    }
+
+    const { pathname } = new URL(request.url);
+    if (request.method === "GET" && (pathname === "/" || pathname === "/api/health")) {
+      return jsonResponse(request, 200, {
+        ok: true,
+        app: "HTTP 安全標頭檢測工具 (Cloudflare Worker)",
+        version: "1.0.0",
       });
     }
 
-    if (url.pathname === "/api/health" && request.method === "GET") {
-      return jsonResponse(request, env, { ok: true, service: "header-checker-worker" });
-    }
-    if (url.pathname !== "/api/scan") {
-      return jsonResponse(request, env, { error: "找不到 API 路徑。" }, 404);
-    }
-    if (request.method !== "POST") {
-      return jsonResponse(request, env, { error: "只支援 POST。" }, 405);
-    }
-    if (!cors) {
-      return new Response("Origin not allowed", { status: 403 });
-    }
-    const contentLength = Number(request.headers.get("Content-Length") || 0);
-    if (contentLength > MAX_BODY_BYTES) {
-      return jsonResponse(request, env, { error: "請求內容過大。" }, 413);
-    }
-    if (!request.headers.get("Content-Type")?.toLowerCase().includes("application/json")) {
-      return jsonResponse(request, env, { error: "Content-Type 必須是 application/json。" }, 415);
+    if (request.method === "POST" && (pathname === "/api/scan" || pathname === "/")) {
+      return handleScan(request);
     }
 
-    try {
-      const result = await scan(request, env);
-      return jsonResponse(request, env, result);
-    } catch (error) {
-      return jsonResponse(
-        request,
-        env,
-        { error: error?.message || "掃描失敗。" },
-        400,
-      );
-    }
+    return jsonResponse(request, 404, { error: "找不到 API 路徑。" });
   },
 };

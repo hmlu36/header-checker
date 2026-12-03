@@ -9,8 +9,18 @@
     loadingTimer: null,
   };
 
-  const WORKER_URL = (window.HEADER_SCAN_CONFIG || {}).workerUrl || "";
-  const USING_WORKER = Boolean(WORKER_URL);
+  const STORAGE_WORKER_KEY = "headerScanWorkerUrl";
+  function getWorkerUrl() {
+    const fromConfig = String((window.HEADER_SCAN_CONFIG || {}).workerUrl || "").trim();
+    if (fromConfig) return fromConfig;
+    try {
+      return String(window.localStorage.getItem(STORAGE_WORKER_KEY) || "").trim();
+    } catch (error) {
+      return "";
+    }
+  }
+  let WORKER_URL = getWorkerUrl();
+  let USING_WORKER = Boolean(WORKER_URL);
 
   const SECURITY_HEADERS = [
     "strict-transport-security",
@@ -193,9 +203,40 @@
       return;
     }
     if (!USING_WORKER && /\.github\.io$/i.test(window.location.hostname)) {
-      showError(
-        "尚未設定 Cloudflare Worker API。請在 web/config.js 的 workerUrl 填入 Worker 網址，重新部署 GitHub Pages。"
-      );
+      els.error.classList.remove("hidden");
+      els.error.innerHTML =
+        '<div class="error-icon">!</div>' +
+        '<div class="error-content">' +
+        "<strong>尚未設定 Cloudflare Worker API</strong>" +
+        "<p>請在 <code>docs/config.js</code> 的 <code>workerUrl</code> 填入 Worker 網址後重新部署，或在下方暫存於本機瀏覽器測試：</p>" +
+        '<div class="error-actions" style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;">' +
+        '<input type="url" id="worker-url-input" placeholder="https://header-scanner.your-subdomain.workers.dev" style="flex:1;min-width:240px;padding:6px 10px;border:1px solid #cbd5e1;border-radius:6px;">' +
+        '<button type="button" class="retry-btn" id="save-worker-url">儲存並開始檢測</button>' +
+        "</div>" +
+        "</div>";
+      const saveBtn = document.getElementById("save-worker-url");
+      const workerInput = document.getElementById("worker-url-input");
+      if (saveBtn && workerInput) {
+        saveBtn.addEventListener("click", function () {
+          const val = workerInput.value.trim().replace(/\/+$/, "");
+          if (!/^https?:\/\//i.test(val)) {
+            workerInput.focus();
+            return;
+          }
+          try {
+            window.localStorage.setItem(STORAGE_WORKER_KEY, val);
+          } catch (error) {
+            // ignore storage errors
+          }
+          WORKER_URL = val;
+          USING_WORKER = true;
+          document.querySelectorAll(".local-only").forEach(function (item) {
+            item.classList.add("hidden");
+          });
+          hideError();
+          els.form.requestSubmit();
+        });
+      }
       return;
     }
     hideError();
