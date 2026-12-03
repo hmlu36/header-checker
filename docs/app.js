@@ -6,6 +6,7 @@
     appscanOnly: false,
     diffOnly: false,
     securityOnly: false,
+    severityFilter: "",
     loadingTimer: null,
   };
 
@@ -269,7 +270,12 @@
       if (!response.ok) {
         throw new Error(data && data.error ? data.error : "掃描失敗（HTTP " + response.status + "）。");
       }
-      state.result = USING_WORKER ? normalizeWorkerResult(data) : data;
+      if (!data || !Array.isArray(data.hops)) {
+        throw new Error("伺服器未回傳有效的掃描節點資料（缺少 hops）。");
+      }
+      const needsNormalize = !data.counts || !Array.isArray(data.checks) || !data.pdf;
+      state.result = needsNormalize ? normalizeWorkerResult(data) : data;
+      state.severityFilter = "";
       render();
     } catch (error) {
       showError(error && error.message ? error.message : String(error));
@@ -294,6 +300,9 @@
       ["cookies", "Cookie 安全屬性", "medium", false],
       ["server", "伺服器資訊揭露", "info", false],
       ["duplicates", "重複的安全標頭", "low", false],
+      ["tls", "TLS 憑證與協定", "medium", false],
+      ["cache", "敏感頁面快取設定", "medium", false],
+      ["mixed-content", "HTTPS 混合內容", "medium", false],
     ];
     const safeReferrer = new Set([
       "no-referrer",
@@ -342,9 +351,14 @@
         hsts, !isHttps || hsts ? null : "Strict-Transport-Security: max-age=31536000; includeSubDomains");
 
       const csp = first("content-security-policy");
-      const cspWeak = csp && /'unsafe-inline'|'unsafe-eval'/.test(csp);
+      const cspWeak = csp && (
+        /'unsafe-inline'|'unsafe-eval'/.test(csp) ||
+        /(?:^|;)\s*[^;]+\s+\*/i.test(csp) ||
+        !/(?:^|;)\s*object-src\s+[^;]*'none'/i.test(csp) ||
+        !/(?:^|;)\s*base-uri\s+/i.test(csp)
+      );
       put("csp", !csp ? "fail" : cspWeak ? "warn" : "pass",
-        !csp ? "缺少 Content-Security-Policy。" : cspWeak ? "CSP 使用 unsafe-inline 或 unsafe-eval，建議改用 nonce 或 hash。" : "已設定 Content-Security-Policy。",
+        !csp ? "缺少 Content-Security-Policy。" : cspWeak ? "CSP 有可強化之處：檢查 unsafe-inline／unsafe-eval、萬用來源，以及 object-src、base-uri 限制。" : "已設定 Content-Security-Policy。",
         csp, !csp ? "Content-Security-Policy: default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'self'" : null);
 
       const xfo = first("x-frame-options");
@@ -447,6 +461,17 @@
         if (isHttps && !cookie.secure) issues.push(cookie.name + "：缺少 Secure");
         if (!cookie.httponly) issues.push(cookie.name + "：缺少 HttpOnly");
         if (!cookie.samesite) issues.push(cookie.name + "：未設定 SameSite");
+        const host = new URL(hop.url).hostname.toLowerCase();
+        const domain = String(cookie.domain || "").replace(/^\./, "").toLowerCase();
+        if (domain && host !== domain && !host.endsWith("." + domain)) {
+          issues.push(cookie.name + "：Domain 不涵蓋目前主機");
+        } else if (domain && host !== domain) {
+          issues.push(cookie.name + "：Domain 擴大至父網域 " + domain);
+        }
+        if (cookie.name.startsWith("__Host-") &&
+            (!cookie.secure || domain || cookie.path !== "/")) {
+          issues.push(cookie.name + "：__Host- 前綴需 Secure、Path=/ 且不可設定 Domain");
+        }
         return issues;
       });
       put("cookies", !cookies.length ? "na" : cookieIssues.length ? "warn" : "pass",
@@ -482,6 +507,35 @@
         duplicates.length ? "同一回應有重複安全標頭：" + duplicates.join("；") : "未發現重複的安全標頭。",
         duplicates.length ? duplicates.join("；") : null,
         duplicates.length ? "只在一個層級設定標頭，避免 IIS 與應用程式重複加入。" : null);
+
+      put("tls", "na",
+        "Cloudflare Worker 未提供可驗證的憑證鏈與協商 TLS 版本；請用本機版檢查。",
+        null, null, "HTTPS 連線可建立不等於憑證與 TLS 組態已完整通過檢查。");
+
+      const path = new URL(hop.url).pathname;
+      const sensitivePath = /\/(login|signin|account|profile|user|admin|checkout|payment)(?:\/|$)/i.test(path);
+      const sensitiveCookie = parsedCookies.some(function (cookie) {
+        return /session|auth|token|(?:^|[_-])sid(?:$|[_-])/i.test(cookie.name);
+      });
+      const cacheControl = get("cache-control").join(", ");
+      if (sensitivePath || sensitiveCookie) {
+        const cacheStatus = /(?:^|,)\s*no-store(?:\s*(?:,|$))/i.test(cacheControl) ? "pass" : "warn";
+        put("cache", cacheStatus,
+          cacheStatus === "pass"
+            ? "疑似敏感頁面已設定 Cache-Control: no-store。"
+            : "此頁面依 URL 或 Cookie 名稱被判定為可能含敏感資料，但未見 Cache-Control: no-store；請依實際內容確認。",
+          cacheControl || null,
+          cacheStatus === "pass" ? null : "對登入後或個人資料回應設定 Cache-Control: no-store。",
+          "此為啟發式提示，無法僅由 URL／標頭確定頁面是否包含個人或登入資料。");
+      } else {
+        put("cache", "na",
+          "未依 URL 或 Cookie 名稱辨識出明確的敏感頁面；請勿將此結果視為內容安全判定。",
+          cacheControl || null);
+      }
+
+      put("mixed-content", "na",
+        "Cloudflare Worker 版不讀取頁面 HTML；請用本機版檢查 HTTPS 頁面的 HTTP 資源參照。",
+        null, null, "本機版只檢查 HTML 中常見資源標記，無法涵蓋 JavaScript 動態載入及外部 CSS。");
 
       const findings = meta.map(function (item) { return out[item[0]]; });
       return { findings: findings, cookies: parsedCookies };
@@ -608,7 +662,8 @@
   }
 
   function renderOverview(result) {
-    const counts = result.counts;
+    const counts = result.counts || { high: 0, medium: 0, low: 0, info: 0 };
+    const risk = result.risk || { level: "info", label: "待確認" };
     const engineLabel = (result.engine || {}).label || "Python urllib";
     const total = counts.high + counts.medium + counts.low + counts.info;
     const hopCount = result.hops.length;
@@ -623,9 +678,9 @@
 
     els.overview.innerHTML =
       '<div class="overview-grid">' +
-      '<div class="stat-card risk-' + esc(result.risk.level) + '">' +
+      '<div class="stat-card risk-' + esc(risk.level) + '">' +
       '<div class="stat-label">風險等級</div>' +
-      '<div class="risk-badge">' + esc(result.risk.label) + "</div>" +
+      '<div class="risk-badge">' + esc(risk.label) + "</div>" +
       '<div class="stat-sub">' +
       (total ? "共 " + total + " 個待改善項目（含導頁各節點）" : "未發現需修正的標頭問題") +
       "</div></div>" +
@@ -644,12 +699,22 @@
       '<div class="stat-card">' +
       '<div class="stat-label">問題統計</div>' +
       '<div class="count-row">' +
-      '<span class="count-item"><i class="dot dot-high"></i>高 ' + counts.high + "</span>" +
-      '<span class="count-item"><i class="dot dot-medium"></i>中 ' + counts.medium + "</span>" +
-      '<span class="count-item"><i class="dot dot-low"></i>低 ' + counts.low + "</span>" +
-      '<span class="count-item"><i class="dot dot-info"></i>參考 ' + counts.info + "</span>" +
+      [["high", "高"], ["medium", "中"], ["low", "低"], ["info", "參考"]].map(function (pair) {
+        const key = pair[0];
+        const value = counts[key] || 0;
+        const active = state.severityFilter === key;
+        return (
+          '<button type="button" class="count-item count-link' + (active ? " is-active" : "") + '" ' +
+          'data-severity="' + key + '" aria-pressed="' + active + '"' +
+          (value ? "" : " disabled") +
+          ' title="' + (value
+            ? (key === "info" ? "查看參考項目" : "查看" + pair[1] + "風險項目")
+            : (key === "info" ? "沒有參考項目" : "沒有" + pair[1] + "風險項目")) + '">' +
+          '<i class="dot dot-' + key + '"></i>' + pair[1] + " " + value + "</button>"
+        );
+      }).join("") +
       "</div>" +
-      '<div class="stat-sub">耗時 ' + formatMs(result.duration_ms) + " · " + esc(formatDate(result.started_at)) +
+      '<div class="stat-sub">點選嚴重性可跳到對應項目 · 耗時 ' + formatMs(result.duration_ms) + " · " + esc(formatDate(result.started_at)) +
       " · 引擎：" + esc(engineLabel) + "</div></div>" +
       "</div>" + warningHtml;
   }
@@ -776,57 +841,52 @@
     const summary = pdf.summary || {};
     els.pdfSummary.innerHTML =
       '<span class="pdf-chip chip-fixed">修復完成 ' + (summary.fixed || 0) + "</span>" +
-      '<span class="pdf-chip chip-partial">部分修復 ' + (summary.partial || 0) + "</span>" +
-      '<span class="pdf-chip chip-unfixed">未修復 ' + (summary.unfixed || 0) + "</span>";
+      '<span class="pdf-chip chip-partial">部分節點未修復 ' + (summary.partial || 0) + "</span>" +
+      '<span class="pdf-chip chip-unfixed">尚未修復 ' + (summary.unfixed || 0) + "</span>";
 
     els.pdf.innerHTML = pdf.items.map(function (item) {
-      const nodes = (item.nodes || []).map(function (node) {
+      const nodes = item.nodes || [];
+      const evaluated = nodes.filter(function (node) {
+        return ["pass", "fail", "warn"].includes(node.status);
+      });
+      const fixedCount = evaluated.filter(function (node) { return node.fixed; }).length;
+      const unresolved = item.unresolved_indexes || [];
+
+      const nodeRows = nodes.map(function (node) {
         const cls = node.status === "na" ? "is-na" : node.fixed ? "is-fixed" : "is-unfixed";
         return (
-          '<div class="pdf-node ' + cls + '" title="' + escAttr(node.message || "") + '">' +
+          '<div class="pdf-node ' + cls + '" title="' + escAttr(node.url + (node.message ? "｜" + node.message : "")) + '">' +
           '<span class="node-tag">節點 ' + (node.index + 1) + "</span>" +
           '<span class="node-code ' + statusTone(node.status_code) + '">' + node.status_code + "</span>" +
-          '<span class="node-value">' + esc(node.value || "未設定") + "</span>" +
+          '<span class="node-value">' + esc(node.value == null || node.value === "" ? "未設定" : node.value) + "</span>" +
           '<span class="node-mark">' + (STATUS_SYMBOLS[node.status] || "?") + "</span>" +
           "</div>"
         );
       }).join("");
 
-      const unresolved = item.unresolved_indexes || [];
-      let note;
-      if (item.verdict === "fixed") {
-        note = "包含原始請求與每一次導頁回應，都已具備此標頭。";
-      } else if (item.verdict === "unfixed") {
-        note = "所有節點都仍未設定（或未正確設定）此標頭。";
-      } else if (item.verdict === "partial") {
-        const urls = unresolved.map(function (index) {
-          const node = (item.nodes || []).find(function (n) { return n.index === index; });
-          return "節點 " + (index + 1) + "（" + (node ? node.url : "") + "）";
-        });
-        note = "導頁鏈中仍有節點未修復：" + urls.join("、");
-      } else {
-        note = "此節點無法判定（可能未適用或未取得回應）。";
-      }
-
       const jump = unresolved.length
-        ? ' <a class="pdf-jump" href="#hop-' + unresolved[0] + '">前往節點 ' + (unresolved[0] + 1) + "</a>"
+        ? '<a class="pdf-jump" href="#hop-' + unresolved[0] + '">查看節點 ' + (unresolved[0] + 1) + "</a>"
         : "";
+      const countText = evaluated.length
+        ? "已修復 " + fixedCount + " / " + evaluated.length + " 節點"
+        : "無可用節點";
 
       return (
-        '<div class="pdf-item verdict-' + esc(item.verdict) + '">' +
-        '<div class="pdf-item-head">' +
+        '<details class="pdf-item verdict-' + esc(item.verdict) + '">' +
+        '<summary class="pdf-item-head">' +
         '<span class="verdict-badge"><i>' + (PDF_VERDICT_ICONS[item.verdict] || "?") + "</i>" + esc(item.verdict_label) + "</span>" +
-        '<span class="sev sev-' + esc(item.severity) + '">' + esc(severityLabel(item.severity)) + "</span>" +
-        '<span class="appscan-tag">PDF</span>' +
         '<span class="pdf-title">' + esc(item.title) + "</span>" +
-        "</div>" +
-        '<div class="pdf-nodes">' + nodes + "</div>" +
-        '<p class="pdf-note">' + esc(note) + jump + "</p>" +
-        '<div class="pdf-fix"><span class="pdf-fix-label">報告修正建議</span>' +
+        '<span class="pdf-count">' + countText + "</span>" +
+        '<span class="pdf-chevron" aria-hidden="true"></span>' +
+        "</summary>" +
+        '<div class="pdf-detail">' +
+        '<div class="pdf-nodes">' + nodeRows + "</div>" +
+        (jump ? '<div class="pdf-detail-foot">' + jump + "</div>" : "") +
+        '<div class="pdf-fix"><span class="pdf-fix-label">修正建議</span>' +
         '<code>' + esc(item.fix) + "</code>" +
         '<button type="button" class="copy-btn" data-copy="' + escAttr(item.fix) + '">複製</button>' +
         "</div>" +
-        "</div>"
+        "</div></details>"
       );
     }).join("");
   }
@@ -905,27 +965,50 @@
   }
 
   function renderHops(result) {
+    const severityFilter = state.severityFilter;
+    const filteredCount = severityFilter
+      ? result.hops.reduce(function (sum, hop) {
+          return sum + (hop.findings || []).filter(function (finding) {
+            return (!state.appscanOnly || finding.appscan) &&
+              finding.severity === severityFilter &&
+              (finding.status === "fail" || finding.status === "warn");
+          }).length;
+        }, 0)
+      : 0;
+    const filterBar = severityFilter
+      ? '<div class="filter-bar"><span>目前只顯示 <b>' + esc(severityLabel(severityFilter)) +
+        "風險</b>項目（" + filteredCount + " 項，含各節點）</span>" +
+        '<button type="button" class="filter-clear" data-clear-severity>清除篩選</button></div>'
+      : "";
+
     const html = result.hops.map(function (hop, index) {
       const allFindings = hop.findings || [];
       const visible = allFindings.filter(function (finding) {
-        return !state.appscanOnly || finding.appscan;
+        return (!state.appscanOnly || finding.appscan) &&
+          (!severityFilter ||
+            (finding.severity === severityFilter &&
+              (finding.status === "fail" || finding.status === "warn")));
       });
       const issues = sortIssues(
         visible.filter(function (finding) {
-          return finding.status === "fail" || finding.status === "warn";
+          return finding.status === "fail" || finding.status === "warn" ||
+            (finding.status === "na" && ["tls", "mixed-content"].includes(finding.id));
         })
       );
       const passCount = visible.filter(function (finding) {
         return finding.status === "pass";
       }).length;
-
       const issuesHtml = issues.length
         ? issues.map(function (finding) {
             return renderFinding(finding, index);
           }).join("")
-        : '<div class="hop-ok"><span class="ok-icon">✓</span><span>此節點未發現需修正的項目' +
-          (passCount ? "，另有 " + passCount + " 項通過" : "") +
-          "。</span></div>";
+        : severityFilter
+          ? '<div class="hop-ok hop-filtered"><span>此節點沒有' +
+            esc(severityFilter === "info" ? "參考" : severityLabel(severityFilter) + "風險") +
+            "的項目。</span></div>"
+          : '<div class="hop-ok"><span class="ok-icon">✓</span><span>此節點未發現需修正的項目' +
+            (passCount ? "，另有 " + passCount + " 項通過" : "") +
+            "。</span></div>";
 
       const cookies = hop.cookies || [];
       const cookieHtml = cookies.length ? renderCookies(cookies) : "";
@@ -953,7 +1036,7 @@
       );
     }).join("");
 
-    els.hops.innerHTML = html;
+    els.hops.innerHTML = filterBar + html;
   }
 
   function renderFinding(finding, hopIndex) {
@@ -1101,7 +1184,7 @@
 
   function buildMarkdown(result) {
     const lines = [];
-    const counts = result.counts;
+    const counts = result.counts || { high: 0, medium: 0, low: 0, info: 0 };
     lines.push("# HTTP 安全標頭檢測報告");
     lines.push("");
     lines.push("- 目標網址：" + result.target_url);
@@ -1326,6 +1409,31 @@
         }
       } else if (copyButton.hasAttribute("data-copy")) {
         copyText(copyButton.getAttribute("data-copy"), copyButton);
+      }
+      return;
+    }
+
+    const severityButton = event.target.closest(".count-link[data-severity]");
+    if (severityButton) {
+      const value = severityButton.getAttribute("data-severity");
+      state.severityFilter = state.severityFilter === value ? "" : value;
+      if (state.result) {
+        renderOverview(state.result);
+        renderHops(state.result);
+        if (state.severityFilter) {
+          const title = document.getElementById("hops-title");
+          if (title) title.scrollIntoView({ behavior: "smooth", block: "start" });
+        }
+      }
+      return;
+    }
+
+    const clearSeverity = event.target.closest("[data-clear-severity]");
+    if (clearSeverity) {
+      state.severityFilter = "";
+      if (state.result) {
+        renderOverview(state.result);
+        renderHops(state.result);
       }
       return;
     }

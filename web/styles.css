@@ -473,6 +473,58 @@ body {
   font-weight: 600;
 }
 
+button.count-item {
+  border: 0;
+  background: none;
+  padding: 2px 0;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  text-decoration: underline dotted #cbd5e1;
+  text-underline-offset: 3px;
+}
+
+button.count-item:hover,
+button.count-item.is-active { color: var(--primary); text-decoration: underline; text-decoration-style: solid; }
+
+button.count-item:disabled { cursor: default; opacity: 0.45; text-decoration: none; }
+
+.filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin-bottom: 12px;
+  padding: 9px 13px;
+  border: 1px solid #b2ddff;
+  border-radius: 9px;
+  background: #eff8ff;
+  color: #175cd3;
+  font-size: 12.5px;
+}
+
+.filter-clear {
+  margin-left: auto;
+  padding: 4px 10px;
+  border: 1px solid #b2ddff;
+  border-radius: 7px;
+  background: #fff;
+  color: #175cd3;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.filter-clear:hover { background: #e0f2fe; }
+
+.hop-ok.hop-filtered {
+  border-style: dashed;
+  background: #f8fafc;
+  color: var(--text-2);
+}
+
 .dot { width: 8px; height: 8px; border-radius: 50%; }
 .dot-high { background: #f04438; }
 .dot-medium { background: #f79009; }
@@ -668,10 +720,11 @@ body {
   border-left-width: 4px;
   border-radius: 12px;
   background: #fff;
-  padding: 13px 15px;
+  padding: 0;
+  overflow: hidden;
 }
 
-.pdf-item + .pdf-item { margin-top: 11px; }
+.pdf-item + .pdf-item { margin-top: 9px; }
 
 .pdf-item.verdict-fixed { border-left-color: #12b76a; }
 .pdf-item.verdict-partial { border-left-color: #f79009; background: linear-gradient(120deg, #fffdf7, #fff); }
@@ -683,7 +736,40 @@ body {
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+  padding: 11px 14px;
+  cursor: pointer;
+  user-select: none;
+  list-style: none;
 }
+
+.pdf-item-head::-webkit-details-marker { display: none; }
+.pdf-item-head:hover { background: rgba(37, 99, 235, 0.035); }
+.pdf-item[open] .pdf-item-head { border-bottom: 1px dashed var(--border); }
+
+.pdf-detail { padding: 0 14px 13px; }
+
+.pdf-count {
+  margin-left: auto;
+  color: var(--text-3);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.pdf-chevron {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  margin-right: 2px;
+  border-right: 2px solid var(--text-3);
+  border-bottom: 2px solid var(--text-3);
+  transform: rotate(45deg);
+  transition: transform 0.15s ease;
+}
+
+.pdf-item[open] .pdf-chevron { transform: rotate(225deg); }
+
+.pdf-detail-foot { margin-top: 10px; }
 
 .verdict-badge {
   display: inline-flex;
@@ -755,17 +841,6 @@ body {
 .node-mark { font-weight: 800; color: var(--text-2); }
 .pdf-node.is-fixed .node-mark { color: var(--green); }
 .pdf-node.is-unfixed .node-mark { color: var(--red); }
-
-.pdf-note {
-  margin: 10px 0 0;
-  color: var(--text-2);
-  font-size: 12.5px;
-  line-height: 1.6;
-  word-break: break-word;
-}
-
-.pdf-item.verdict-partial .pdf-note { color: #93370d; }
-.pdf-item.verdict-unfixed .pdf-note { color: #912018; }
 
 .pdf-jump { color: var(--primary); font-weight: 700; text-decoration: none; }
 .pdf-jump:hover { text-decoration: underline; }

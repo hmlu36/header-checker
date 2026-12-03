@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import argparse
+import html.parser
 import http.cookiejar
 import json
 import os
@@ -207,6 +208,27 @@ CHECK_META: dict[str, dict[str, Any]] = {
             }
         ],
     },
+    "tls": {
+        "name": "TLS 憑證與協定",
+        "severity": "medium",
+        "appscan": False,
+        "cwe": [295, 326],
+        "refs": [],
+    },
+    "cache": {
+        "name": "敏感頁面快取設定",
+        "severity": "medium",
+        "appscan": False,
+        "cwe": [525],
+        "refs": [],
+    },
+    "mixed-content": {
+        "name": "HTTPS 混合內容",
+        "severity": "medium",
+        "appscan": False,
+        "cwe": [319],
+        "refs": [],
+    },
 }
 
 CHECK_ORDER = list(CHECK_META)
@@ -349,6 +371,138 @@ def _parse_set_cookie(raw: str) -> dict[str, Any] | None:
         elif k == "max-age":
             cookie["max_age"] = v
     return cookie
+
+
+def _inspect_tls(
+    url: str, timeout: float, insecure: bool, system_verified: bool = False
+) -> dict[str, Any]:
+    """取得實際協商的 TLS 版本；不傳送 HTTP 請求或憑證資料。"""
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme.lower() != "https":
+        return {"status": "na", "message": "此節點不是 HTTPS。"}
+    host = parts.hostname or ""
+    port = parts.port or 443
+    context = ssl.create_default_context()
+    if insecure or system_verified:
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+    try:
+        with socket.create_connection((host, port), timeout=timeout) as raw:
+            with context.wrap_socket(raw, server_hostname=host) as connection:
+                version = connection.version() or "未知"
+                cipher = connection.cipher()
+                return {
+                    "status": (
+                        "fail" if version not in ("TLSv1.2", "TLSv1.3")
+                        else "warn" if insecure
+                        else "pass"
+                    ),
+                    "version": version,
+                    "cipher": cipher[0] if cipher else None,
+                    "message": (
+                        f"協商版本 {version}；憑證由系統 curl/Schannel 驗證。"
+                        if system_verified
+                        else f"協商版本 {version}，憑證通過系統驗證。"
+                        if not insecure
+                        else f"協商版本 {version}；本次掃描略過了憑證驗證。"
+                    ),
+                    "verified": not insecure,
+                }
+    except ssl.SSLCertVerificationError as exc:
+        return {
+            "status": "fail",
+            "message": f"TLS 憑證未通過系統驗證：{exc}",
+            "verified": False,
+        }
+    except (OSError, ssl.SSLError, ValueError) as exc:
+        return {"status": "na", "message": f"無法取得 TLS 協定資訊：{exc}"}
+
+
+class _MixedContentParser(html.parser.HTMLParser):
+    RESOURCE_ATTRS = {
+        "script": ("src",),
+        "img": ("src", "srcset"),
+        "iframe": ("src",),
+        "frame": ("src",),
+        "audio": ("src",),
+        "video": ("src", "poster"),
+        "source": ("src", "srcset"),
+        "track": ("src",),
+        "embed": ("src",),
+        "object": ("data",),
+        "link": ("href",),
+    }
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.urls: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        allowed = self.RESOURCE_ATTRS.get(tag.lower(), ())
+        attrs_map = {name.lower(): value or "" for name, value in attrs}
+        if tag.lower() == "link" and not set(
+            attrs_map.get("rel", "").lower().split()
+        ).intersection({"stylesheet", "icon", "preload", "modulepreload", "manifest"}):
+            return
+        for name, value in attrs:
+            if name.lower() not in allowed or not value:
+                continue
+            candidates = value.split(",") if name.lower() == "srcset" else [value]
+            for candidate in candidates:
+                resource = candidate.strip().split()[0] if candidate.strip() else ""
+                if resource.lower().startswith("http://"):
+                    self.urls.append(resource)
+
+
+def _inspect_mixed_content(
+    url: str, timeout: float, insecure: bool, user_agent: str
+) -> dict[str, Any]:
+    if urllib.parse.urlsplit(url).scheme.lower() != "https":
+        return {"status": "na", "message": "最終頁面不是 HTTPS，混合內容檢查不適用。"}
+    context = ssl.create_default_context()
+    if insecure:
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+    opener = urllib.request.build_opener(
+        _NoRedirect(), urllib.request.HTTPSHandler(context=context)
+    )
+    request = urllib.request.Request(
+        url,
+        headers={"User-Agent": user_agent, "Accept": "text/html,*/*;q=0.8"},
+    )
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            content_type = response.headers.get("Content-Type", "").lower()
+            if "text/html" not in content_type and "application/xhtml+xml" not in content_type:
+                return {"status": "na", "message": "最終回應不是 HTML，未執行混合內容檢查。"}
+            body = response.read(1024 * 1024 + 1)
+            truncated = len(body) > 1024 * 1024
+            charset = response.headers.get_content_charset() or "utf-8"
+        parser = _MixedContentParser()
+        parser.feed(body[: 1024 * 1024].decode(charset, errors="replace"))
+        unique = list(dict.fromkeys(parser.urls))
+        if unique:
+            return {
+                "status": "warn",
+                "message": "HTTPS 頁面包含 HTTP 資源參照：" + "、".join(unique[:5]) +
+                ("（僅列出前 5 個）" if len(unique) > 5 else ""),
+                "value": unique,
+                "detail": "此為 HTML 標記的靜態檢查；JavaScript 動態載入及外部 CSS 內容未包含在內。",
+                "recommendation": "將頁面資源改用 HTTPS，並檢查 script、img、iframe、link 等資源網址。",
+            }
+        if truncated:
+            return {
+                "status": "warn",
+                "message": "HTML 超過 1 MiB，僅檢查前 1 MiB，結果不完整。",
+                "detail": "未在已檢查內容中找到明確的 HTTP 資源參照。",
+            }
+        return {
+            "status": "pass",
+            "message": "已檢查 HTML 中常見資源標記，未發現明確的 HTTP 資源參照。",
+            "detail": "JavaScript 動態載入及外部 CSS 內容未包含在此檢查。",
+        }
+    except Exception as exc:
+        return {"status": "na", "message": f"無法讀取 HTML 進行混合內容檢查：{exc}"}
 
 
 def _severity_max(a: str | None, b: str) -> str:
@@ -501,10 +655,15 @@ def _analyze_hop(
                 issues.append("script-src 允許 'unsafe-inline'")
             if "'unsafe-eval'" in script:
                 issues.append("script-src 允許 'unsafe-eval'")
-            if "*" in script:
-                issues.append("script-src 允許任意來源（*）")
-            if "object-src" not in directives and "default-src" not in directives:
-                issues.append("缺少 object-src 或 default-src")
+            if any("*" in {token.lower() for token in values} for values in directives.values()):
+                issues.append("directive 允許任意來源（*）")
+            if not any(
+                token.lower() == "'none'"
+                for token in directives.get("object-src", [])
+            ):
+                issues.append("object-src 建議明確設為 'none'")
+            if "base-uri" not in directives:
+                issues.append("缺少 base-uri 限制")
         issues = list(dict.fromkeys(issues))
         if issues:
             findings.append(
@@ -908,6 +1067,8 @@ def _analyze_hop(
         worst: str | None = None
         for cookie in cookies:
             name = cookie["name"] or "(未命名)"
+            host = (hop.get("host") or "").lower().lstrip(".")
+            cookie_domain = (cookie.get("domain") or "").lower().lstrip(".")
             if scheme == "https" and not cookie["secure"]:
                 issues.append(f"{name}：缺少 Secure")
                 worst = _severity_max(worst, "medium")
@@ -924,6 +1085,19 @@ def _analyze_hop(
             elif samesite not in ("lax", "strict", "none"):
                 issues.append(f"{name}：SameSite 值無法辨識（{cookie['samesite']}）")
                 worst = _severity_max(worst, "low")
+            if cookie_domain and host and not (
+                host == cookie_domain or host.endswith("." + cookie_domain)
+            ):
+                issues.append(f"{name}：Domain 不涵蓋目前主機，瀏覽器可能拒收")
+                worst = _severity_max(worst, "low")
+            elif cookie_domain and host and host != cookie_domain:
+                issues.append(f"{name}：Domain 擴大至父網域 {cookie_domain}")
+                worst = _severity_max(worst, "low")
+            if name.startswith("__Host-") and (
+                not cookie["secure"] or cookie_domain or cookie.get("path") != "/"
+            ):
+                issues.append(f"{name}：__Host- 前綴需 Secure、Path=/ 且不可設定 Domain")
+                worst = _severity_max(worst, "medium")
         if issues:
             status = "fail" if worst in ("high", "medium") else "warn"
             findings.append(
@@ -1016,6 +1190,107 @@ def _analyze_hop(
         findings.append(
             _finding("duplicates", "pass", "未發現重複的安全標頭。")
         )
+
+    # 15. TLS 協定與憑證（本機版可取得；雲端 Worker 由前端標記為不適用）
+    tls = hop.get("tls_info")
+    if scheme != "https":
+        findings.append(_finding("tls", "na", "此節點不是 HTTPS。"))
+    elif not tls:
+        findings.append(_finding("tls", "na", "未取得 TLS 協定探測資料。"))
+    elif tls.get("status") == "pass":
+        findings.append(
+            _finding(
+                "tls",
+                "pass",
+                "TLS 協定與憑證檢查通過：" + tls.get("message", ""),
+                value=" · ".join(filter(None, [tls.get("version"), tls.get("cipher")])),
+            )
+        )
+    elif tls.get("status") == "fail":
+        findings.append(
+            _finding(
+                "tls",
+                "fail",
+                tls.get("message", "TLS 協定或憑證檢查未通過。"),
+                value=tls.get("version"),
+                recommendation="使用 TLS 1.2 或 TLS 1.3，並安裝有效且完整的憑證鏈。",
+            )
+        )
+    elif tls.get("status") == "warn":
+        findings.append(
+            _finding(
+                "tls", "warn", tls.get("message", "TLS 憑證驗證未執行。"),
+                value=" · ".join(filter(None, [tls.get("version"), tls.get("cipher")])),
+                detail="因已啟用忽略 TLS 憑證錯誤，無法在此結果中確認憑證有效性。",
+            )
+        )
+    else:
+        findings.append(_finding("tls", "na", tls.get("message", "無法取得 TLS 資訊。")))
+
+    # 16. 敏感頁面快取（依 URL／Cookie 名稱啟發式判斷，只提供警告）
+    cache_values = hmap.get("cache-control", [])
+    cache_control = ", ".join(cache_values).lower()
+    cache_directives = {
+        part.strip().split("=", 1)[0].strip()
+        for value in cache_values
+        for part in value.split(",")
+    }
+    sensitive_path = bool(
+        re.search(r"/(login|signin|account|profile|user|admin|checkout|payment)(?:/|$)",
+                  urllib.parse.urlsplit(hop["url"]).path, re.IGNORECASE)
+    )
+    sensitive_cookie = any(
+        re.search(
+            r"session|auth|token|(?:^|[_-])sid(?:$|[_-])",
+            cookie.get("name", ""),
+            re.IGNORECASE,
+        )
+        for cookie in cookies
+    )
+    if sensitive_path or sensitive_cookie:
+        if "no-store" in cache_directives:
+            findings.append(
+                _finding("cache", "pass", "疑似敏感頁面已設定 Cache-Control: no-store。",
+                         value=", ".join(cache_values))
+            )
+        else:
+            findings.append(
+                _finding(
+                    "cache", "warn",
+                    "此頁面依 URL 或 Cookie 名稱被判定為可能含敏感資料，但未見 Cache-Control: no-store；請依實際內容確認。",
+                    value=", ".join(cache_values) if cache_values else None,
+                    detail="此為啟發式提示，無法僅由 URL／標頭確定頁面是否包含個人或登入資料。",
+                    recommendation="對登入後或個人資料回應設定 Cache-Control: no-store。",
+                )
+            )
+    else:
+        findings.append(
+            _finding(
+                "cache", "na",
+                "未依 URL 或 Cookie 名稱辨識出明確的敏感頁面；請勿將此結果視為內容安全判定。",
+                value=", ".join(cache_values) if cache_values else None,
+            )
+        )
+
+    # 17. HTTPS 混合內容（只檢查已取得的最終 HTML）
+    mixed = hop.get("mixed_content") if is_final else None
+    if mixed:
+        findings.append(
+            _finding(
+                "mixed-content",
+                mixed.get("status", "na"),
+                mixed.get("message", "混合內容檢查未完成。"),
+                value=", ".join(mixed.get("value", [])) if mixed.get("value") else None,
+                detail=mixed.get("detail"),
+                recommendation=mixed.get("recommendation"),
+            )
+        )
+    elif scheme != "https":
+        findings.append(_finding("mixed-content", "na", "此節點不是 HTTPS。"))
+    elif not is_final:
+        findings.append(_finding("mixed-content", "na", "僅檢查最終頁面的 HTML。"))
+    else:
+        findings.append(_finding("mixed-content", "na", "未取得 HTML 檢查結果。"))
 
     return findings
 
@@ -1683,6 +1958,11 @@ def scan(
         hop["scheme"] = urllib.parse.urlsplit(hop["url"]).scheme.lower()
         hop["host"] = urllib.parse.urlsplit(hop["url"]).hostname or ""
         hop["headers_count"] = len(hop["headers"])
+        if hop["scheme"] == "https":
+            hop["tls_info"] = _inspect_tls(
+                hop["url"], timeout, insecure,
+                system_verified=(used_engine == "curl" and not insecure),
+            )
         hop["cookies"] = [
             cookie
             for cookie in (
@@ -1691,6 +1971,10 @@ def scan(
             )
             if cookie
         ]
+        if i == len(hops) - 1 and hop["status"] < 400:
+            hop["mixed_content"] = _inspect_mixed_content(
+                hop["url"], timeout, insecure, ua
+            )
         hop["findings"] = _analyze_hop(
             hop,
             is_final=(i == len(hops) - 1),

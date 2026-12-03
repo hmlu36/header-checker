@@ -121,7 +121,7 @@
         <div class="section-head">
           <div>
             <h2 id="pdf-title">AppScan 報告弱點修復追蹤</h2>
-            <p>逐項確認報告中的問題是否已加上標頭；若只有部分節點修復，會標示尚未處理的導頁節點。</p>
+            <p>逐項確認報告中的問題是否已修復；點開項目可查看各節點狀態與修正建議。</p>
           </div>
           <div id="pdf-summary" class="pdf-summary"></div>
         </div>
@@ -166,7 +166,7 @@
 
       <section class="disclaimer">
         <strong>使用提醒</strong>
-        <p>本工具只檢查 HTTP 回應標頭，不取代完整的弱點掃描。請只對你有權限測試的網站使用。報告可能包含 <code>Set-Cookie</code> 等敏感內容，分享前請自行確認。</p>
+        <p>本工具主要檢查 HTTP 回應標頭；本機版另會讀取最終頁面最多 1 MiB HTML，以檢查常見混合內容標記，不執行 JavaScript，也不取代完整弱點掃描。請只對你有權限測試的網站使用。報告可能包含 <code>Set-Cookie</code> 等敏感內容，分享前請自行確認。</p>
       </section>
     </main>
 
