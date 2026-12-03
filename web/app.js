@@ -269,7 +269,11 @@
       if (!response.ok) {
         throw new Error(data && data.error ? data.error : "掃描失敗（HTTP " + response.status + "）。");
       }
-      state.result = USING_WORKER ? normalizeWorkerResult(data) : data;
+      if (!data || !Array.isArray(data.hops)) {
+        throw new Error("伺服器未回傳有效的掃描節點資料（缺少 hops）。");
+      }
+      const needsNormalize = !data.counts || !Array.isArray(data.checks) || !data.pdf;
+      state.result = needsNormalize ? normalizeWorkerResult(data) : data;
       render();
     } catch (error) {
       showError(error && error.message ? error.message : String(error));
@@ -608,7 +612,8 @@
   }
 
   function renderOverview(result) {
-    const counts = result.counts;
+    const counts = result.counts || { high: 0, medium: 0, low: 0, info: 0 };
+    const risk = result.risk || { level: "info", label: "待確認" };
     const engineLabel = (result.engine || {}).label || "Python urllib";
     const total = counts.high + counts.medium + counts.low + counts.info;
     const hopCount = result.hops.length;
@@ -623,9 +628,9 @@
 
     els.overview.innerHTML =
       '<div class="overview-grid">' +
-      '<div class="stat-card risk-' + esc(result.risk.level) + '">' +
+      '<div class="stat-card risk-' + esc(risk.level) + '">' +
       '<div class="stat-label">風險等級</div>' +
-      '<div class="risk-badge">' + esc(result.risk.label) + "</div>" +
+      '<div class="risk-badge">' + esc(risk.label) + "</div>" +
       '<div class="stat-sub">' +
       (total ? "共 " + total + " 個待改善項目（含導頁各節點）" : "未發現需修正的標頭問題") +
       "</div></div>" +
@@ -1101,7 +1106,7 @@
 
   function buildMarkdown(result) {
     const lines = [];
-    const counts = result.counts;
+    const counts = result.counts || { high: 0, medium: 0, low: 0, info: 0 };
     lines.push("# HTTP 安全標頭檢測報告");
     lines.push("");
     lines.push("- 目標網址：" + result.target_url);
