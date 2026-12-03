@@ -325,7 +325,7 @@ async function handleScan(request) {
 }
 
 export default {
-  async fetch(request) {
+  async fetch(request, env) {
     if (request.method === "OPTIONS") {
       return new Response(null, { status: 204, headers: corsHeaders(request) });
     }
@@ -335,7 +335,7 @@ export default {
     }
 
     const { pathname } = new URL(request.url);
-    if (request.method === "GET" && (pathname === "/" || pathname === "/api/health")) {
+    if (request.method === "GET" && pathname === "/api/health") {
       return jsonResponse(request, 200, {
         ok: true,
         app: "HTTP 安全標頭檢測工具 (Cloudflare Worker)",
@@ -345,6 +345,21 @@ export default {
 
     if (request.method === "POST" && (pathname === "/api/scan" || pathname === "/")) {
       return handleScan(request);
+    }
+
+    // Let this same Worker serve the static frontend after checking API routes.
+    // Configure the Cloudflare Static Assets binding as "ASSETS".
+    if (env && env.ASSETS && (request.method === "GET" || request.method === "HEAD")) {
+      return env.ASSETS.fetch(request);
+    }
+
+    // Keep a useful root response for an API-only deployment without assets.
+    if (request.method === "GET" && pathname === "/") {
+      return jsonResponse(request, 200, {
+        ok: true,
+        app: "HTTP 安全標頭檢測工具 (Cloudflare Worker)",
+        version: "1.0.0",
+      });
     }
 
     return jsonResponse(request, 404, { error: "找不到 API 路徑。" });

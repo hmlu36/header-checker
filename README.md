@@ -22,6 +22,17 @@
 
 Workers 的免費額度、限制及方案可能變動，請以 Cloudflare Dashboard 顯示的最新用量與方案為準。
 
+### 沿用目前的 `workers.dev` 網址（網站與 API 共用）
+
+若 `https://header-checker.hmlu36.workers.dev/` 已在提供靜態頁面，可沿用同一個 hostname；部署時需讓 Worker 先處理 `/api/scan`，再將其他請求交給靜態資產。專案提供 `worker/wrangler.toml`，以現有 Worker 名稱 `header-checker`、`docs/` 作靜態資產：
+
+```powershell
+npx wrangler login
+npx wrangler deploy --config worker/wrangler.toml
+```
+
+這會更新同名 Worker，並透過 `ASSETS` binding 保留 `docs/` 網站；部署後確認 `/api/health` 回傳 `ok: true`，再從同一個網址掃描。若現有網站不是由這個 Worker／`docs/` 提供，先確認靜態檔案目錄與 Worker 名稱，再執行部署；不要直接用 API-only 程式覆蓋原 Worker，否則可能使首頁不再提供靜態頁面。
+
 ### B. 建立 GitHub Pages 網站
 
 1. 在 GitHub 建立一個 repository，將 `header-checker` 資料夾**裡面的內容**放在 repository 根目錄（確認根目錄有 `web/`、`worker/` 和 `.github/`）。
@@ -45,6 +56,8 @@ Workers 的免費額度、限制及方案可能變動，請以 Cloudflare Dashbo
 在瀏覽器開啟 `https://<worker-name>.<account-subdomain>.workers.dev/api/health`，應看到 `{"ok":true,...}`。之後從 GitHub Pages 網頁貼上 `ALLOWED_HOSTS` 內的網址測試。
 
 若顯示 CORS 錯誤，確認 Worker 的 `ALLOWED_ORIGINS` 與瀏覽器網址來源完全相同（不含路徑），並重新 Deploy Worker。
+
+若看到 `Cloudflare Worker API 路徑不存在（HTTP 404）`，通常是 `workerUrl` 指到了只提供靜態網頁的主機。請在 Cloudflare **另建一個獨立的 Worker API**，部署 `worker/worker.js`，確認 `<worker-api>.workers.dev/api/health` 回傳 JSON 的 `ok: true`，再把該 Worker API 網址填入部署使用的 `web/config.js` 或 `docs/config.js`。不要將 GitHub Pages／靜態網站網址當作 Worker API 網址。
 
 ### Worker 限制
 

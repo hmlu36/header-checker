@@ -261,11 +261,46 @@
           }),
         }
       );
+      const responseText = await response.text();
       let data;
       try {
-        data = await response.json();
+        data = responseText ? JSON.parse(responseText) : null;
       } catch (error) {
-        throw new Error("伺服器回應格式錯誤（HTTP " + response.status + "）。");
+        const endpoint = USING_WORKER
+          ? WORKER_URL.replace(/\/+$/, "") + "/api/scan"
+          : window.location.origin + "/api/scan";
+        if (response.status === 404 && USING_WORKER) {
+          throw new Error(
+            "Cloudflare Worker API 路徑不存在（HTTP 404）： " + endpoint +
+            "。目前 workerUrl 可能指向靜態網站，而不是 API Worker。請將 worker/worker.js 部署成獨立 Worker，並把它的 workers.dev 網址填入部署所用的 web/config.js 或 docs/config.js。"
+          );
+        }
+        if (response.status === 404) {
+          throw new Error(
+            "本機掃描 API 不存在（HTTP 404）： " + endpoint +
+            "。請用 start.bat 啟動本機伺服器，不要直接開啟 index.html。"
+          );
+        }
+        throw new Error(
+          "伺服器回應不是有效 JSON（HTTP " + response.status + "，" +
+          (response.headers.get("Content-Type") || "未提供 Content-Type") + "）。"
+        );
+      }
+      if (!data) {
+        if (response.status === 404 && USING_WORKER) {
+          const endpoint = WORKER_URL.replace(/\/+$/, "") + "/api/scan";
+          throw new Error(
+            "Cloudflare Worker API 路徑不存在（HTTP 404）： " + endpoint +
+            "。目前 workerUrl 可能指向靜態網站，而不是 API Worker。請將 worker/worker.js 部署成獨立 Worker，並把它的 workers.dev 網址填入部署所用的 web/config.js 或 docs/config.js。"
+          );
+        }
+        if (response.status === 404) {
+          throw new Error(
+            "本機掃描 API 不存在（HTTP 404）： " + window.location.origin + "/api/scan" +
+            "。請用 start.bat 啟動本機伺服器，不要直接開啟 index.html。"
+          );
+        }
+        throw new Error("伺服器回傳空白回應（HTTP " + response.status + "）。");
       }
       if (!response.ok) {
         throw new Error(data && data.error ? data.error : "掃描失敗（HTTP " + response.status + "）。");
