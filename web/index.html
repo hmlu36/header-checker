@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>HTTP 安全標頭檢測工具</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="app">
+    <header class="hero">
+      <div class="hero-glow hero-glow-a"></div>
+      <div class="hero-glow hero-glow-b"></div>
+      <div class="brand">
+        <div class="logo" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 3 4.5 6v5.4c0 4.7 3.2 8.3 7.5 9.6 4.3-1.3 7.5-4.9 7.5-9.6V6L12 3Z"/>
+            <path d="m8.8 12 2.2 2.2 4.2-4.4"/>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <h1>HTTP 安全標頭檢測</h1>
+          <p>輸入網址，檢查原始與導頁後每一個節點的回應標頭</p>
+        </div>
+      </div>
+      <div class="hero-badges">
+        <span class="hero-badge">貼上即自動檢測</span>
+        <span class="hero-badge">導頁前後對照</span>
+        <span class="hero-badge">AppScan 修復追蹤</span>
+      </div>
+    </header>
+
+    <section class="panel scan-panel" aria-label="掃描設定">
+      <form id="scan-form" autocomplete="off">
+        <div class="url-row">
+          <div class="url-field">
+            <svg class="url-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="11" cy="11" r="7"/>
+              <path d="m20 20-3.5-3.5"/>
+            </svg>
+            <input id="url-input" name="url" type="text" inputmode="url" spellcheck="false"
+                   placeholder="cems.moenv.gov.tw/cems 或 https://example.com/" aria-label="要檢測的網址">
+          </div>
+          <button type="submit" id="scan-btn" class="primary-btn">
+            <span class="btn-label">開始檢測</span>
+            <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M5 12h14M13 6l6 6-6 6"/>
+            </svg>
+          </button>
+        </div>
+        <div class="options-row">
+          <label class="option local-only">
+            <input type="checkbox" id="opt-insecure">
+            <span>忽略 TLS 憑證錯誤</span>
+          </label>
+          <label class="option">
+            <span>逾時</span>
+            <select id="opt-timeout">
+              <option value="5">5 秒</option>
+              <option value="10" selected>10 秒</option>
+              <option value="20">20 秒</option>
+              <option value="30">30 秒</option>
+            </select>
+          </label>
+          <label class="option local-only" title="自動：Python 連線失败時改用系統 curl（走 Windows 憑證商店，會自動補中間憑證）">
+            <span>連線引擎</span>
+            <select id="opt-engine">
+              <option value="auto" selected>自動（建議）</option>
+              <option value="python">Python</option>
+              <option value="curl">系統 curl</option>
+            </select>
+          </label>
+          <label class="option">
+            <input type="checkbox" id="opt-appscan">
+            <span>只看 AppScan 報告項目</span>
+          </label>
+          <span class="hint">未輸入 scheme 時預設為 https://</span>
+        </div>
+      </form>
+      <div id="error-box" class="error-box hidden" role="alert"></div>
+    </section>
+
+    <section id="loading" class="panel loading hidden" aria-live="polite">
+      <div class="spinner" aria-hidden="true"></div>
+      <div>
+        <strong>正在連線並收集每一個導頁節點…</strong>
+        <p id="loading-time">已等待 0 秒</p>
+      </div>
+    </section>
+
+    <main id="results" class="hidden">
+      <section class="results-toolbar">
+        <div class="toolbar-title">
+          <span class="live-dot"></span>
+          <span id="result-title">掃描結果</span>
+        </div>
+        <div class="toolbar-actions">
+          <button type="button" id="download-md" class="ghost-btn">下載 Markdown</button>
+          <button type="button" id="download-json" class="ghost-btn">下載 JSON</button>
+        </div>
+      </section>
+
+      <section id="overview" class="overview" aria-label="總覽"></section>
+
+      <section class="panel section" aria-labelledby="diff-title">
+        <div class="section-head">
+          <div>
+            <h2 id="diff-title">標頭對照表（導頁前 / 導頁後）</h2>
+            <p id="diff-caption">同一個標頭在原始請求與每一次導頁回應中的值，缺少的節點會標示出來。</p>
+          </div>
+          <div class="diff-controls">
+            <label class="option"><input type="checkbox" id="diff-only"><span>只顯示有差異</span></label>
+            <label class="option"><input type="checkbox" id="security-only"><span>只顯示安全標頭</span></label>
+          </div>
+        </div>
+        <div id="headerdiff"></div>
+      </section>
+
+      <section class="panel section" aria-labelledby="pdf-title">
+        <div class="section-head">
+          <div>
+            <h2 id="pdf-title">AppScan 報告弱點修復追蹤</h2>
+            <p>逐項確認報告中的問題是否已加上標頭；若只有部分節點修復，會標示尚未處理的導頁節點。</p>
+          </div>
+          <div id="pdf-summary" class="pdf-summary"></div>
+        </div>
+        <div id="pdf"></div>
+      </section>
+
+      <section class="panel section" aria-labelledby="chain-title">
+        <div class="section-head">
+          <div>
+            <h2 id="chain-title">導頁鏈</h2>
+            <p>原始請求與每一次重新導向都會保留，修正時可逐節點比對。</p>
+          </div>
+        </div>
+        <div id="chain"></div>
+      </section>
+
+      <section class="panel section" aria-labelledby="matrix-title">
+        <div class="section-head">
+          <div>
+            <h2 id="matrix-title">檢查結果矩陣</h2>
+            <p>同一項標頭在不同節點的狀態；點擊格子可跳到該節點的詳細結果。</p>
+          </div>
+          <div class="legend">
+            <span><i class="lg lg-pass">✓</i>通過</span>
+            <span><i class="lg lg-fail">✗</i>未通過</span>
+            <span><i class="lg lg-warn">!</i>警告</span>
+            <span><i class="lg lg-na">–</i>不適用</span>
+          </div>
+        </div>
+        <div id="matrix"></div>
+      </section>
+
+      <section class="panel section" aria-labelledby="hops-title">
+        <div class="section-head">
+          <div>
+            <h2 id="hops-title">各節點詳細結果</h2>
+            <p>依嚴重性列出未通過與警告項目，並附上原始回應標頭。</p>
+          </div>
+        </div>
+        <div id="hops"></div>
+      </section>
+
+      <section class="disclaimer">
+        <strong>使用提醒</strong>
+        <p>本工具只檢查 HTTP 回應標頭，不取代完整的弱點掃描。請只對你有權限測試的網站使用。報告可能包含 <code>Set-Cookie</code> 等敏感內容，分享前請自行確認。</p>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <span>HTTP Header Scanner v1.0.0</span>
+      <span>本機執行 · 僅供授權測試</span>
+    </footer>
+  </div>
+
+  <script src="config.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
