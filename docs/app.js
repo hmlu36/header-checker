@@ -386,15 +386,35 @@
         hsts, !isHttps || hsts ? null : "Strict-Transport-Security: max-age=31536000; includeSubDomains");
 
       const csp = first("content-security-policy");
-      const cspWeak = csp && (
-        /'unsafe-inline'|'unsafe-eval'/.test(csp) ||
-        /(?:^|;)\s*[^;]+\s+\*/i.test(csp) ||
-        !/(?:^|;)\s*object-src\s+[^;]*'none'/i.test(csp) ||
-        !/(?:^|;)\s*base-uri\s+/i.test(csp)
-      );
+      const cspIssues = [];
+      if (csp) {
+        const directives = {};
+        csp.split(";").forEach(function (rawPart) {
+          const part = rawPart.trim();
+          if (!part) return;
+          const tokens = part.split(/\s+/);
+          const name = tokens[0].toLowerCase();
+          if (!(name in directives)) {
+            directives[name] = tokens.slice(1);
+          }
+        });
+        const scriptValues = ("script-src" in directives ? directives["script-src"] : directives["default-src"]) || [];
+        const scriptSet = new Set(scriptValues.map(function (t) { return t.toLowerCase(); }));
+        if (scriptSet.has("'unsafe-inline'")) cspIssues.push("script-src 允許 'unsafe-inline'");
+        if (scriptSet.has("'unsafe-eval'")) cspIssues.push("script-src 允許 'unsafe-eval'");
+        const hasWildcard = Object.keys(directives).some(function (key) {
+          return directives[key].some(function (t) { return t === "*"; });
+        });
+        if (hasWildcard) cspIssues.push("directive 允許任意來源（*）");
+        const objectValues = ("object-src" in directives ? directives["object-src"] : directives["default-src"]) || [];
+        const hasObjectNone = objectValues.some(function (t) { return t.toLowerCase() === "'none'"; });
+        if (!hasObjectNone) cspIssues.push("object-src 建議明確設為 'none'");
+        if (!("base-uri" in directives)) cspIssues.push("缺少 base-uri 限制");
+      }
+      const cspWeak = csp && cspIssues.length > 0;
       put("csp", !csp ? "fail" : cspWeak ? "warn" : "pass",
-        !csp ? "缺少 Content-Security-Policy。" : cspWeak ? "CSP 有可強化之處：檢查 unsafe-inline／unsafe-eval、萬用來源，以及 object-src、base-uri 限制。" : "已設定 Content-Security-Policy。",
-        csp, !csp ? "Content-Security-Policy: default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'self'" : null);
+        !csp ? "缺少 Content-Security-Policy。" : cspWeak ? "CSP 設定有可強化之處：" + cspIssues.join("；") + "。" : "已設定 Content-Security-Policy。",
+        csp, !csp || cspWeak ? "Content-Security-Policy: default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'self'" : null);
 
       const xfo = first("x-frame-options");
       const frameAncestors = csp && /(?:^|;)\s*frame-ancestors\b/i.test(csp);

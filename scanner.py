@@ -643,24 +643,24 @@ def _analyze_hop(
         issues: list[str] = []
         for policy in csp_values:
             directives = _parse_csp(policy)
-            script = {
-                token.lower()
-                for token in (
-                    directives.get("script-src")
-                    or directives.get("default-src")
-                    or []
-                )
-            }
+            script_values = (
+                directives["script-src"]
+                if "script-src" in directives
+                else directives.get("default-src", [])
+            )
+            script = {token.lower() for token in script_values}
             if "'unsafe-inline'" in script:
                 issues.append("script-src 允許 'unsafe-inline'")
             if "'unsafe-eval'" in script:
                 issues.append("script-src 允許 'unsafe-eval'")
             if any("*" in {token.lower() for token in values} for values in directives.values()):
                 issues.append("directive 允許任意來源（*）")
-            if not any(
-                token.lower() == "'none'"
-                for token in directives.get("object-src", [])
-            ):
+            object_values = (
+                directives["object-src"]
+                if "object-src" in directives
+                else directives.get("default-src", [])
+            )
+            if not any(token.lower() == "'none'" for token in object_values):
                 issues.append("object-src 建議明確設為 'none'")
             if "base-uri" not in directives:
                 issues.append("缺少 base-uri 限制")
